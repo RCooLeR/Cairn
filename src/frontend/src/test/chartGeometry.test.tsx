@@ -3,6 +3,18 @@ import { Line, LineChart, ResponsiveContainer } from "recharts";
 import { describe, expect, it } from "vitest";
 
 describe("chart test geometry", () => {
+  it("preserves native layout measurements for unrelated elements", () => {
+    const element = document.createElement("div");
+    element.style.width = "640px";
+    element.style.height = "320px";
+    document.body.append(element);
+    expect(element.clientWidth).toBe(0);
+    expect(element.clientHeight).toBe(0);
+    expect(element.offsetWidth).toBe(0);
+    expect(element.offsetHeight).toBe(0);
+    element.remove();
+  });
+
   it("renders responsive charts at their explicit container dimensions", async () => {
     render(
       <div style={{ height: "320px", width: "640px" }}>

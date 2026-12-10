@@ -179,6 +179,27 @@ if (typeof globalThis.ResizeObserver === "undefined") {
     };
   };
 
+  // Recharts measures content-box dimensions before its observer notification. jsdom
+  // has no layout pass, so limit synthetic dimensions to the chart measuring node.
+  // Every unrelated element keeps its native measurement behavior.
+  for (const [property, dimension, fallback] of [
+    ["clientWidth", "width", 800],
+    ["clientHeight", "height", 400],
+  ] as const) {
+    const nativeDimension = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      property,
+    )?.get as ((this: HTMLElement) => number) | undefined;
+    Object.defineProperty(HTMLElement.prototype, property, {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("recharts-responsive-container")
+          ? observedDimension(this, dimension, fallback)
+          : (nativeDimension?.call(this) ?? 0);
+      },
+    });
+  }
+
   class TestResizeObserver implements ResizeObserver {
     constructor(private readonly callback: ResizeObserverCallback) {}
 
