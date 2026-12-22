@@ -34,6 +34,9 @@ const (
 // Run owns all Wails-specific bootstrapping so the domain core stays free of
 // Wails imports, as required by the architecture spec.
 func Run(assets fs.FS) error {
+	trace := windowsStartupTrace()
+	defer trace.close()
+	trace.mark("starting")
 	icon, err := fs.ReadFile(assets, "assets/cairn-icon.png")
 	if err != nil {
 		slog.Warn("failed to read application icon", "error", err)
@@ -75,6 +78,7 @@ func Run(assets fs.FS) error {
 			DisableQuitOnLastWindowClosed: true,
 		},
 	})
+	trace.mark("application created")
 	ctx, cancel := context.WithCancel(context.Background())
 	eventBus := bus.New()
 
@@ -91,6 +95,7 @@ func Run(assets fs.FS) error {
 		return err
 	}
 
+	trace.mark("database ready")
 	providerSet := defaultProviderSet()
 	providerManager := providers.NewManager(db.Providers(), db.Settings(), providerSet)
 	providerManager.ApplySavedSettings(ctx)
@@ -108,9 +113,6 @@ func Run(assets fs.FS) error {
 		projectPlans.Close()
 		agentFilePlans.Close()
 	}
-	// OnShutdown normally owns this cleanup. The defer also covers a Wails
-	// startup failure or any other return path before that callback completes.
-	defer closePlanStores()
 	registryManager := registrycore.NewManager(providerManager, auditRepo)
 	registryManager.Settings = db.Settings()
 	providerInstallLifecycle := services.NewProviderInstallLifecycle(ctx)
@@ -178,19 +180,20 @@ func Run(assets fs.FS) error {
 		PortForwardService: portForwardService,
 	})
 	providerService.Runtime = runtimeController
-	// Wails normally invokes OnShutdown, but startup failures can return before
-	// that hook runs. Both paths must cancel and join runtime workers before
-	// closing their database and event bus.
-	shutdown := sync.OnceFunc(func() {
-		cancel()
+	quitRequested := &atomic.Bool{}
+	onShutdown, finish := shutdownCallbacks(runtime.GOOS == "windows", quitRequested, cancel, func() {
 		providerInstallLifecycle.StopAll()
 		runtimeController.StopAll()
 		closePlanStores()
 		eventBus.Close()
 		_ = db.Close()
+		trace.mark("cleanup complete")
 	})
-	defer shutdown()
-	app.OnShutdown(shutdown)
+	defer finish()
+	app.OnShutdown(func() {
+		trace.mark("shutdown requested")
+		onShutdown()
+	})
 
 	notificationService := wailsnotifications.New()
 	for _, service := range []application.Service{
@@ -228,7 +231,9 @@ func Run(assets fs.FS) error {
 		if activeProvider, err := providerManager.ActiveProvider(ctx); err == nil && activeProvider != nil {
 			runtimeProvider = activeProvider
 		}
+		trace.mark("checking Docker CLI")
 		maybeAutoInstallWindowsDockerCLIShim(ctx, db.Settings(), runtimeProvider)
+		trace.mark("binding provider")
 		if _, err := runtimeController.RebindProvider(ctx, runtimeProvider); err != nil {
 			// A saved provider can be temporarily unavailable or have been
 			// removed outside Cairn. Keep the runtime stopped and let the app
@@ -237,6 +242,7 @@ func Run(assets fs.FS) error {
 		}
 	}
 
+	trace.mark("creating window")
 	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            appName,
@@ -260,13 +266,37 @@ func Run(assets fs.FS) error {
 	instanceWindowMu.Lock()
 	instanceWindow = mainWindow
 	instanceWindowMu.Unlock()
-	quitRequested := &atomic.Bool{}
+	if trace != nil {
+		ready := sync.OnceFunc(func() { trace.mark("webview runtime ready") })
+		mainWindow.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) { ready() })
+	}
 	trayNoticeShown := &atomic.Bool{}
 	configureSystemTray(app, mainWindow, icon, notificationService, quitRequested, trayNoticeShown)
 	startDesktopNotificationBridge(ctx, eventBus, notificationService)
 	forwardBusEvents(ctx, eventBus, mainWindow, bus.FrontendEventRoutes())
 
-	return app.Run()
+	trace.mark("entering event loop")
+	err = app.Run()
+	trace.mark("event loop returned")
+	return err
+}
+
+// Wails runs the Windows shutdown hook on the message thread. Allow the
+// window to close immediately and join workers when Run returns. The defer
+// also owns cleanup when startup fails before the hook can run.
+func shutdownCallbacks(windows bool, quitting *atomic.Bool, cancel context.CancelFunc, cleanup func()) (onShutdown, finish func()) {
+	signal := func() {
+		quitting.Store(true)
+		cancel()
+	}
+	finish = sync.OnceFunc(func() {
+		signal()
+		cleanup()
+	})
+	if windows {
+		return signal, finish
+	}
+	return finish, finish
 }
 
 type restorableMainWindow interface {

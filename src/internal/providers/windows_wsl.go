@@ -816,11 +816,29 @@ func isWSLInvocationFailure(result *CommandResult, err error) bool {
 }
 
 func (p *WindowsWSLProvider) dockerDialCommand(ctx context.Context) ([]string, error) {
+	// Both transports need the same WSL launcher. A stalled launcher must
+	// not trigger a second full timeout while checking the fallback.
+	ctx, cancel := context.WithTimeout(ctx, wslCommandTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	distro := p.configuredDistro()
-	if p.runWSLOK(ctx, distro, "docker", "--host", wslDockerSocketHost, "system", "dial-stdio", "--help") {
+	result, err := p.runWSL(ctx, distro, "docker", "--host", wslDockerSocketHost, "system", "dial-stdio", "--help")
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err == nil && result != nil && result.ExitCode == 0 {
 		return []string{wslCommandName, "-d", distro, "--", "docker", "--host", wslDockerSocketHost, "system", "dial-stdio"}, nil
 	}
-	if p.runWSLOK(ctx, distro, "sh", "-lc", "command -v socat >/dev/null 2>&1") {
+	if isWSLInvocationFailure(result, err) {
+		return nil, apperror.Wrap(apperror.ProviderNotReady, "WSL could not start the Docker API transport", err)
+	}
+	hasSocat := p.runWSLOK(ctx, distro, "sh", "-lc", "command -v socat >/dev/null 2>&1")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if hasSocat {
 		return []string{wslCommandName, "-d", distro, "--", "socat", "UNIX-CONNECT:/var/run/docker.sock", "-"}, nil
 	}
 	return nil, apperror.New(

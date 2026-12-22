@@ -309,7 +309,9 @@ func TestAppRuntimeBridgeStartFailurePublishesDegradedProviderWarning(t *testing
 	}
 
 	successfulBridge := &bridgeStartStub{}
-	runtimeController.bridgeFactory = func(dockerbridge.Provider, dockerbridge.Options) runtimeDockerBridge {
+	var probe func(error)
+	runtimeController.bridgeFactory = func(_ dockerbridge.Provider, options dockerbridge.Options) runtimeDockerBridge {
+		probe = options.OnProbe
 		return successfulBridge
 	}
 	if _, warning := runtimeController.startDockerBridge(ctx, bridgeProviderStub{id: "linux_native"}); warning != nil {
@@ -321,6 +323,19 @@ func TestAppRuntimeBridgeStartFailurePublishesDegradedProviderWarning(t *testing
 	}
 	if len(summaries[0].Status.Warnings) != 0 {
 		t.Fatalf("provider warning remained after bridge recovery: %#v", summaries[0].Status.Warnings)
+	}
+	if probe == nil {
+		t.Fatal("missing transport probe callback")
+	}
+	probe(context.DeadlineExceeded)
+	summaries, err = providerManager.ListProviders(ctx)
+	if err != nil || len(summaries[0].Status.Warnings) != 1 || !strings.Contains(summaries[0].Status.Warnings[0].Message, "Docker engine") {
+		t.Fatalf("missing transport warning: %#v, %v", summaries, err)
+	}
+	probe(nil)
+	summaries, err = providerManager.ListProviders(ctx)
+	if err != nil || len(summaries[0].Status.Warnings) != 0 {
+		t.Fatalf("transport warning remained after recovery: %#v, %v", summaries, err)
 	}
 	failedBridge.Stop()
 	successfulBridge.Stop()

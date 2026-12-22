@@ -168,6 +168,8 @@ func (r *appRuntime) RebindProvider(ctx context.Context, provider providers.Plat
 	}
 	carriedBridgeState := previous.provider != nil && provider != nil && previous.provider.ID() == provider.ID()
 	bridgeOutcomeKnown := false
+	// Join the old listener's probe callback before clearing its warnings.
+	previous.stop()
 	if !carriedBridgeState {
 		r.clearDockerBridgeState(previous.provider)
 	}
@@ -176,7 +178,6 @@ func (r *appRuntime) RebindProvider(ctx context.Context, provider providers.Plat
 			r.clearDockerBridgeState(previous.provider)
 		}
 	}()
-	previous.stop()
 	if provider == nil {
 		r.mu.Lock()
 		r.state = runtimeStateStopped
@@ -373,8 +374,8 @@ func (r *appRuntime) StopAll() {
 	if r.serviceMu != nil {
 		r.serviceMu.Unlock()
 	}
-	r.clearDockerBridgeState(previous.provider)
 	previous.stop()
+	r.clearDockerBridgeState(previous.provider)
 	r.mu.Lock()
 	r.state = runtimeStateStopped
 	r.mu.Unlock()
@@ -458,7 +459,17 @@ func statsConcurrency(provider providers.PlatformProvider) int {
 }
 
 func (r *appRuntime) startDockerBridge(ctx context.Context, provider dockerbridge.Provider) (runtimeDockerBridge, *models.ProviderWarning) {
-	bridge := r.bridgeFactory(provider, dockerbridge.Options{})
+	// A pipe client can arrive before Start returns. Clear a previous bind
+	// warning before reporting the first probe so we never erase a new failure.
+	bound := sync.OnceFunc(func() { r.clearDockerBridgeState(provider) })
+	bridge := r.bridgeFactory(provider, dockerbridge.Options{OnProbe: func(err error) {
+		bound()
+		if err == nil {
+			r.clearDockerBridgeState(provider)
+			return
+		}
+		r.reportDockerBridgeFailure(ctx, provider, err, "Cairn could not connect its Windows Docker CLI bridge to the Docker engine. Check the selected provider and retry the Docker command.")
+	}})
 	var err error
 	if bridge == nil {
 		err = errors.New("bridge manager was not created")
@@ -466,7 +477,7 @@ func (r *appRuntime) startDockerBridge(ctx context.Context, provider dockerbridg
 		err = bridge.Start(ctx)
 	}
 	if err == nil {
-		r.clearDockerBridgeState(provider)
+		bound()
 		return bridge, nil
 	}
 
@@ -478,6 +489,10 @@ func (r *appRuntime) startDockerBridge(ctx context.Context, provider dockerbridg
 		message += "."
 	}
 	message += " Close conflicting Cairn or Docker processes, or repair named-pipe permissions, then reconnect the provider or restart Cairn."
+	return bridge, r.reportDockerBridgeFailure(ctx, provider, err, message)
+}
+
+func (r *appRuntime) reportDockerBridgeFailure(ctx context.Context, provider dockerbridge.Provider, err error, message string) *models.ProviderWarning {
 	warning := models.ProviderWarning{
 		Code:    providers.WarningDockerBridgeUnavailable,
 		Message: message,
@@ -491,7 +506,7 @@ func (r *appRuntime) startDockerBridge(ctx context.Context, provider dockerbridg
 	}
 	slog.Warn("Docker CLI bridge unavailable", "provider", providerID, "error", err)
 	r.publishDockerBridgeFailureTransition(ctx, providerID, warning)
-	return bridge, &warning
+	return &warning
 }
 
 func (r *appRuntime) clearDockerBridgeWarning(provider interface{ ID() string }) {

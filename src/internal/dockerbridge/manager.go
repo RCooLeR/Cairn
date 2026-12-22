@@ -22,8 +22,61 @@ type DialerProvider interface {
 	DockerDialContext(context.Context) (func(context.Context, string, string) (net.Conn, error), error)
 }
 
+type dialFunc = func(context.Context, string, string) (net.Conn, error)
+
+// The listener starts before the Windows message loop. Wait until a client
+// connects to probe WSL. All clients use the bridge lifetime context and
+// share a pending probe, including its failure. Only cache a working dialer.
+func lazyDialer(provider DialerProvider, onProbe func(error)) dialFunc {
+	type probe struct {
+		done chan struct{}
+		dial dialFunc
+		err  error
+	}
+	var mu sync.Mutex
+	var current *probe
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		p := current
+		if p == nil {
+			p = &probe{done: make(chan struct{})}
+			current = p
+			mu.Unlock()
+			p.dial, p.err = provider.DockerDialContext(ctx)
+			if onProbe != nil && ctx.Err() == nil {
+				onProbe(p.err)
+			}
+			mu.Lock()
+			if p.err != nil {
+				current = nil
+			}
+			close(p.done)
+			mu.Unlock()
+		} else {
+			mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-p.done:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if p.err != nil {
+			return nil, p.err
+		}
+		return p.dial(ctx, network, address)
+	}
+}
+
 type Options struct {
 	Pipes []string
+	// OnProbe reports transport discovery once per attempt, including recovery.
+	OnProbe func(error)
 }
 
 type Manager struct {
@@ -51,6 +104,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	if !supported {
 		return nil
 	}
+	return m.start(ctx, listenPipe)
+}
+
+func (m *Manager) start(ctx context.Context, listen func(string) (net.Listener, error)) error {
 	if m == nil || m.provider == nil {
 		return nil
 	}
@@ -67,10 +124,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err != nil || !strings.HasPrefix(host, "unix://") {
 		return err
 	}
-	dialContext, err := dialerProvider.DockerDialContext(ctx)
-	if err != nil {
-		return err
-	}
+	dialContext := lazyDialer(dialerProvider, m.options.OnProbe)
 
 	m.mu.Lock()
 	if m.cancel != nil {
@@ -88,7 +142,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	var listenErrs []error
 	for _, pipe := range uniqueStrings(pipes) {
-		listener, err := listenPipe(pipe)
+		listener, err := listen(pipe)
 		if err != nil {
 			listenErrs = append(listenErrs, err)
 			continue
@@ -143,7 +197,7 @@ func (m *Manager) Stop() {
 	m.wg.Wait()
 }
 
-func (m *Manager) serve(ctx context.Context, listener net.Listener, dialContext func(context.Context, string, string) (net.Conn, error)) {
+func (m *Manager) serve(ctx context.Context, listener net.Listener, dialContext dialFunc) {
 	defer m.wg.Done()
 	for {
 		conn, err := listener.Accept()
@@ -165,7 +219,7 @@ func (m *Manager) serve(ctx context.Context, listener net.Listener, dialContext 
 	}
 }
 
-func (m *Manager) handle(ctx context.Context, client net.Conn, dialContext func(context.Context, string, string) (net.Conn, error)) {
+func (m *Manager) handle(ctx context.Context, client net.Conn, dialContext dialFunc) {
 	defer m.wg.Done()
 	defer m.untrackConn(client)
 

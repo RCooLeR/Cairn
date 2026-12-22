@@ -8,6 +8,61 @@ import (
 	"time"
 )
 
+func TestWSLDockerProbeDoesNotLaunchFallbackAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &stalledTransportRunner{fakeRunner: newFakeRunner()}
+		provider := NewWindowsWSL(WindowsWSLOptions{Runner: runner})
+		start := time.Now()
+		_, err := provider.DockerDialContext(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || runner.calls != 1 || time.Since(start) > wslCommandTimeout {
+			t.Fatalf("stalled WSL transport probe: calls=%d elapsed=%v error=%v", runner.calls, time.Since(start), err)
+		}
+	})
+}
+
+type stalledTransportRunner struct {
+	*fakeRunner
+	calls int
+	first func() (*CommandResult, error)
+}
+
+func (r *stalledTransportRunner) Run(ctx context.Context, timeout time.Duration, _ string, _ ...string) (*CommandResult, error) {
+	r.calls++
+	if r.calls == 1 && r.first != nil {
+		return r.first()
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestWSLDockerFallbackUsesRemainingTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &stalledTransportRunner{fakeRunner: newFakeRunner(), first: func() (*CommandResult, error) {
+			time.Sleep(wslCommandTimeout / 2)
+			return &CommandResult{ExitCode: 1}, errors.New("dial-stdio unavailable")
+		}}
+		provider := NewWindowsWSL(WindowsWSLOptions{Runner: runner})
+		start := time.Now()
+		_, err := provider.DockerDialContext(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || runner.calls != 2 || time.Since(start) != wslCommandTimeout {
+			t.Fatalf("fallback: calls=%d elapsed=%v error=%v", runner.calls, time.Since(start), err)
+		}
+	})
+}
+
+func TestWSLDockerSkipsFallbackOnLauncherFailure(t *testing.T) {
+	runner := &stalledTransportRunner{fakeRunner: newFakeRunner(), first: func() (*CommandResult, error) {
+		return nil, errors.New("could not start wsl.exe")
+	}}
+	provider := NewWindowsWSL(WindowsWSLOptions{Runner: runner})
+	_, err := provider.DockerDialContext(t.Context())
+	if err == nil || runner.calls != 1 {
+		t.Fatalf("launcher failure: calls=%d error=%v", runner.calls, err)
+	}
+}
+
 type blockedIPRunner struct {
 	*fakeRunner
 	gate chan struct{}

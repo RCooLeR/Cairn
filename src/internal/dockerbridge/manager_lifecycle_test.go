@@ -2,13 +2,143 @@ package dockerbridge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type probingProvider struct {
+	probes  atomic.Int32
+	resolve func(context.Context) error
+}
+
+func (*probingProvider) ID() string { return "test" }
+
+func (*probingProvider) DockerHost(context.Context) (string, error) {
+	return "unix:///var/run/docker.sock", nil
+}
+
+func (p *probingProvider) DockerDialContext(ctx context.Context) (func(context.Context, string, string) (net.Conn, error), error) {
+	p.probes.Add(1)
+	if err := p.resolve(ctx); err != nil {
+		return nil, err
+	}
+	return func(context.Context, string, string) (net.Conn, error) {
+		return nil, io.EOF
+	}, nil
+}
+
+func TestStartListensWithoutProbingBackend(t *testing.T) {
+	provider := &probingProvider{resolve: func(context.Context) error {
+		return errors.New("WSL is still starting")
+	}}
+	m := New(provider, Options{Pipes: []string{"test"}})
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	defer func() { _ = conn.Close() }()
+	listener := &lateAcceptListener{conn: conn, entered: make(chan struct{}), closed: make(chan struct{})}
+	if err := m.start(t.Context(), func(string) (net.Listener, error) { return listener, nil }); err != nil {
+		t.Fatalf("starting the listener waited for the backend: %v", err)
+	}
+	<-listener.entered
+	m.Stop()
+	if got := provider.probes.Load(); got != 0 {
+		t.Fatalf("started %d probes without a pipe client", got)
+	}
+}
+
+func TestStopCancelsPendingBridgeProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		provider := &probingProvider{resolve: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		m := New(provider, Options{Pipes: []string{"test"}})
+		listener := &pipeListener{clients: make(chan net.Conn)}
+		if err := m.start(t.Context(), func(string) (net.Listener, error) { return listener, nil }); err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			conn, peer := net.Pipe()
+			defer func() { _ = peer.Close() }()
+			listener.clients <- conn
+		}
+		synctest.Wait()
+		m.Stop()
+		if got := provider.probes.Load(); got != 1 {
+			t.Fatalf("concurrent clients started %d probes, want one", got)
+		}
+	})
+}
+
+func TestBridgeRetriesFailedProbeAndReusesWorkingDialer(t *testing.T) {
+	unavailable := errors.New("backend unavailable")
+	provider := &probingProvider{resolve: func(context.Context) error { return unavailable }}
+	var outcomes []error
+	dial := lazyDialer(provider, func(err error) { outcomes = append(outcomes, err) })
+	if _, err := dial(t.Context(), "unix", defaultDockerSocket); !errors.Is(err, unavailable) {
+		t.Fatalf("first dial: %v", err)
+	}
+	provider.resolve = func(context.Context) error { return nil }
+	for range 2 {
+		if _, err := dial(t.Context(), "unix", defaultDockerSocket); !errors.Is(err, io.EOF) {
+			t.Fatalf("dial after recovery: %v", err)
+		}
+	}
+	if got := provider.probes.Load(); got != 2 {
+		t.Fatalf("got %d probes, want one failure and one success", got)
+	}
+	if len(outcomes) != 2 || !errors.Is(outcomes[0], unavailable) || outcomes[1] != nil {
+		t.Fatalf("probe outcomes = %v", outcomes)
+	}
+}
+
+func TestConcurrentBridgeClientsShareStalledProbeFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		unavailable := errors.New("backend unavailable")
+		provider := &probingProvider{resolve: func(context.Context) error {
+			<-release
+			return unavailable
+		}}
+		dial := lazyDialer(provider, nil)
+		const clients = 12
+		results := make(chan error, clients)
+		for range clients {
+			go func() {
+				_, err := dial(t.Context(), "unix", defaultDockerSocket)
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		for range clients {
+			if err := <-results; !errors.Is(err, unavailable) {
+				t.Fatalf("dial error = %v", err)
+			}
+		}
+		if got := provider.probes.Load(); got != 1 {
+			t.Fatalf("got %d WSL probes for %d clients, want one", got, clients)
+		}
+	})
+}
+
+type pipeListener struct{ clients chan net.Conn }
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	if c, ok := <-l.clients; ok {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *pipeListener) Close() error { close(l.clients); return nil }
+func (*pipeListener) Addr() net.Addr { return nil }
 
 // Simulate Accept completing after Stop has taken its connection snapshot.
 type lateAcceptListener struct {
